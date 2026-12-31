@@ -3,9 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#111111">
-<title>Lecture Recorder</title>
+<title>Lecture Transcriber</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0 auto;max-width:480px;padding:20px 16px 40px;font:17px/1.4 -apple-system,system-ui,sans-serif;background:#111;color:#eee}
@@ -23,24 +22,23 @@ input{width:100%}
 </style>
 </head>
 <body>
-<h1>Lecture Recorder</h1>
+<h1>Lecture Transcriber</h1>
 <input id="cls" placeholder="Class name, e.g. Biology 101">
-<button id="start" class="main">Record</button>
+<button id="start" class="main">Start</button>
 <p id="note" role="alert"></p>
-<p class="muted">Keep this page open and the screen on while recording. Turn on Do Not Disturb. Ask your professor before recording.</p>
-<h2>Recordings</h2>
+<p class="muted">Writes down what it hears. No audio is kept. Keep this page open and the screen on. Ask your professor first.</p>
+<h2>Transcripts</h2>
 <div id="list"></div>
 
 <div id="rec" class="overlay" hidden>
   <div id="time">0:00</div>
-  <div class="muted">Recording. Keep this screen open.</div>
+  <div id="live" class="muted"></div>
   <div id="warn" role="alert"></div>
-  <div id="live" class="muted">Waiting for speech…</div>
   <button id="stop" class="main">Stop</button>
 </div>
 
 <div id="ask" class="overlay" hidden>
-  <div id="question"></div>
+  <div>Send transcript to computer now?</div>
   <button id="send" class="main">Send</button>
   <button id="later">Later</button>
 </div>
@@ -49,234 +47,172 @@ input{width:100%}
 const $ = id => document.getElementById(id);
 const note = t => $('note').textContent = t;
 
+// Same database as earlier versions of this page.
 const dbReady = new Promise((ok, no) => {
   const r = indexedDB.open('lectures', 1);
-  r.onupgradeneeded = () => {
-    r.result.createObjectStore('recs', { keyPath: 'id' });
-    r.result.createObjectStore('chunks', { autoIncrement: true }).createIndex('rec', 'rec');
-  };
+  r.onupgradeneeded = () => r.result.createObjectStore('recs', { keyPath: 'id' });
   r.onsuccess = () => ok(r.result);
   r.onerror = () => no(r.error);
 });
-async function tx(store, mode, fn) {
+async function tx(mode, fn) {
   const db = await dbReady;
   return new Promise((ok, no) => {
-    const t = db.transaction(store, mode);
-    const req = fn(t.objectStore(store));
+    const t = db.transaction('recs', mode);
+    const req = fn(t.objectStore('recs'));
     t.oncomplete = () => ok(req && req.result);
     t.onerror = t.onabort = () => no(t.error);
   });
 }
-const putRec = r => tx('recs', 'readwrite', s => s.put(r));
+const save = r => tx('readwrite', s => s.put(r)).catch(() => { $('warn').textContent = 'Could not save. Storage may be full. Tap Stop.'; });
+const toFile = r => new File([r.text], r.name + '.txt', { type: 'text/plain' });
 
-async function toFile(r) {
-  const parts = await tx('chunks', 'readonly', s => s.index('rec').getAll(r.id));
-  if (!parts.length) return null;
-  const ext = r.type.includes('mp4') ? 'm4a' : r.type.includes('ogg') ? 'ogg' : 'webm';
-  return new File(parts.map(p => p.blob), r.name + '.' + ext, { type: r.type.split(';')[0] });
-}
-
-function download(file) {
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(file);
-  a.download = file.name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-}
-
-// Must be called straight from a tap, with the file already built.
-async function send(r, file) {
+// Must be called straight from a tap.
+async function send(r) {
+  const file = toFile(r);
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try {
       await navigator.share({ files: [file] });
       r.sent = true;
-      await putRec(r);
+      await save(r);
       render();
       return;
     } catch (e) {
       if (e.name === 'AbortError') return;
     }
   }
-  download(file);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   note('Sharing did not work, so the file was downloaded instead.');
 }
 
-let recorder, stream, lock, timer, current, writes;
+let current, speech, listening = false, active = false, interim = '', speechEnded, timer, quiet, lock;
 
-const toText = r => r.text ? new File([r.text], r.name + '.txt', { type: 'text/plain' }) : null;
-
-// Live transcript. The audio recording carries on even if this fails.
-let speech, listening = false, interim = '', speechEnded;
-
-function transcribe(r) {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  const fail = () => { listening = false; $('live').textContent = 'No live transcript on this phone. Audio is still recording.'; };
-  speechEnded = Promise.resolve();
-  interim = '';
-  $('live').textContent = 'Waiting for speech…';
-  if (!SR) return fail();
-  listening = true;
-  const listen = () => {
-    let ended;
-    speechEnded = new Promise(ok => ended = ok);
-    speech = new SR();
-    speech.lang = 'en-US';
-    speech.continuous = true;
-    speech.interimResults = true;
-    speech.onresult = e => {
-      interim = '';
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const said = e.results[i][0].transcript;
-        if (e.results[i].isFinal) { r.text += said.trim() + '\n'; putRec(r); }
-        else interim += said;
-      }
-      $('live').textContent = (r.text + interim).slice(-160);
-    };
-    speech.onerror = e => { if (['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'].includes(e.error)) fail(); };
-    speech.onend = () => {
-      if (interim.trim()) { r.text += interim.trim() + '\n'; interim = ''; putRec(r); }
-      ended();
-      if (listening) setTimeout(() => listening && listen(), 300);
-    };
-    try { speech.start(); } catch (e) { fail(); ended(); }
-  };
-  listen();
+function fail(why) {
+  listening = false;
+  $('live').textContent = '';
+  $('warn').textContent = 'No words: speech problem (' + why + '). Tap Stop.';
 }
 
-async function stopTranscribing() {
-  listening = false;
-  try { speech && speech.stop(); } catch (e) {}
-  await Promise.race([speechEnded, new Promise(ok => setTimeout(ok, 3000))]);
+function listen() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return fail('not supported in this browser');
+  const r = current;
+  let ended;
+  speechEnded = new Promise(ok => ended = ok);
+  speech = new SR();
+  speech.lang = 'en-US';
+  speech.continuous = true;
+  speech.interimResults = true;
+  speech.onresult = e => {
+    interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const said = e.results[i][0].transcript;
+      if (e.results[i].isFinal) { r.text += said.trim() + '\n'; save(r); }
+      else interim += said;
+    }
+    $('warn').textContent = '';
+    $('live').textContent = (r.text + interim).slice(-300);
+  };
+  speech.onerror = e => {
+    if (['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported', 'network'].includes(e.error)) fail(e.error);
+  };
+  speech.onend = () => {
+    if (interim.trim()) { r.text += interim.trim() + '\n'; interim = ''; save(r); }
+    ended();
+    if (listening) setTimeout(() => listening && listen(), 300);
+  };
+  try { speech.start(); } catch (e) { ended(); fail(e.name); }
 }
 
 async function keepAwake() {
   try { lock = await navigator.wakeLock.request('screen'); }
-  catch (e) { $('warn').textContent = 'Could not keep the screen awake. Set Auto-Lock to Never.'; }
+  catch (e) { note('Could not keep the screen awake. Set Auto-Lock to Never.'); }
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!recorder || recorder.state === 'inactive') return;
-  if (document.hidden) $('warn').textContent = 'You left the app. Part of the lecture may be missing.';
+  if (!active) return;
+  if (document.hidden) $('warn').textContent = 'You left the page. Part of the lecture may be missing.';
   else keepAwake();
 });
 
-$('start').onclick = async () => {
+$('start').onclick = () => {
   note('');
   $('warn').textContent = '';
-  $('start').disabled = true;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const type = ['audio/mp4', 'audio/webm', 'audio/ogg'].find(t => MediaRecorder.isTypeSupported(t));
-    recorder = new MediaRecorder(stream, { ...(type && { mimeType: type }), audioBitsPerSecond: 48000 });
-    const d = new Date(), p = n => String(n).padStart(2, '0');
-    const cls = $('cls').value.trim().replace(/[^\w -]+/g, '').replace(/\s+/g, '-') || 'lecture';
-    current = {
-      id: String(d.getTime()),
-      name: `${cls}_${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`,
-      type: recorder.mimeType || type || 'audio/mp4',
-      done: false, sent: false, text: ''
-    };
-    await putRec(current);
-    writes = Promise.resolve();
-    const id = current.id;
-    recorder.ondataavailable = e => {
-      if (!e.data.size) return;
-      writes = writes
-        .then(() => tx('chunks', 'readwrite', s => s.add({ rec: id, blob: e.data })))
-        .catch(() => { $('warn').textContent = 'Could not save audio. Storage may be full. Stop now.'; });
-    };
-    recorder.onstop = finish;
-    recorder.onerror = () => { $('warn').textContent = 'Recording error. Stop and start again.'; };
-    const track = stream.getAudioTracks()[0];
-    track.onmute = () => { $('warn').textContent = 'Microphone was interrupted. Part of the lecture may be missing.'; };
-    track.onended = () => { note('The recording was interrupted. What was captured is saved.'); stop(); };
-    recorder.start(5000);
-    transcribe(current);
-    const t0 = Date.now();
-    timer = setInterval(() => {
-      const s = Math.floor((Date.now() - t0) / 1000);
-      $('time').textContent = Math.floor(s / 60) + ':' + p(s % 60);
-    }, 500);
-    $('time').textContent = '0:00';
-    $('rec').hidden = false;
-    keepAwake();
-  } catch (e) {
-    stream && stream.getTracks().forEach(t => t.stop());
-    note('Could not start recording. Check that the microphone is allowed. (' + e.name + ')');
-    $('start').disabled = false;
-  }
+  $('live').textContent = 'Listening…';
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  const cls = $('cls').value.trim().replace(/[^\w -]+/g, '').replace(/\s+/g, '-') || 'lecture';
+  const r = current = {
+    id: String(d.getTime()),
+    name: `${cls}_${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`,
+    done: false, sent: false, text: ''
+  };
+  interim = '';
+  active = listening = true;
+  speechEnded = Promise.resolve();
+  $('rec').hidden = false;
+  $('time').textContent = '0:00';
+  // Start listening before any waiting, so the iPhone treats it as part of the tap.
+  listen();
+  save(r);
+  keepAwake();
+  timer = setInterval(() => {
+    const t = Math.floor((Date.now() - d) / 1000);
+    $('time').textContent = Math.floor(t / 60) + ':' + p(t % 60);
+  }, 500);
+  quiet = setTimeout(() => {
+    if (listening && !r.text && !interim) $('warn').textContent = 'No words yet. In Settings, check Siri is on, and Dictation under General, Keyboard.';
+  }, 15000);
 };
 
-function stop() {
-  if (recorder && recorder.state !== 'inactive') recorder.stop();
-}
-$('stop').onclick = stop;
-
-async function finish() {
+$('stop').onclick = async () => {
+  if (!active) return;
+  active = listening = false;
   clearInterval(timer);
-  await stopTranscribing();
-  stream.getTracks().forEach(t => t.stop());
+  clearTimeout(quiet);
+  try { speech && speech.stop(); } catch (e) {}
+  await Promise.race([speechEnded, new Promise(ok => setTimeout(ok, 3000))]);
   lock && lock.release().catch(() => {});
-  await writes;
   const r = current;
+  const problem = $('warn').textContent;
   r.done = true;
-  await putRec(r);
   $('rec').hidden = true;
-  $('start').disabled = false;
+  if (!r.text) {
+    await tx('readwrite', s => s.delete(r.id));
+    await render();
+    return note('No words were captured. ' + problem.replace(' Tap Stop.', ''));
+  }
+  await save(r);
   await render();
-  const text = toText(r);
-  const file = text || await toFile(r);
-  if (!file) return note('No audio was captured.');
-  $('question').textContent = text ? 'Send transcript to computer now?' : 'No transcript was made. Send the audio instead?';
-  $('send').onclick = () => { $('ask').hidden = true; send(r, file); };
+  $('send').onclick = () => { $('ask').hidden = true; send(r); };
   $('ask').hidden = false;
-}
+};
 $('later').onclick = () => $('ask').hidden = true;
 
 async function render() {
-  const recs = await tx('recs', 'readonly', s => s.getAll());
-  const cards = [];
-  for (const r of recs.reverse()) {
-    const file = await toFile(r);
-    const el = (tag, text, cls) => Object.assign(document.createElement(tag), { textContent: text, className: cls || '' });
-    const card = el('div', '', 'card');
-    const size = file ? (file.size / 1048576).toFixed(1) + ' MB' : 'no audio';
-    card.append(el('div', r.name), el('div', size + ' · ' + (r.sent ? 'Sent' : 'Not sent'), 'muted'));
-    const row = el('div', '', 'row');
-    for (const [label, f] of [['Send transcript', toText(r)], ['Send audio', file]]) {
-      if (!f) continue;
-      const b = el('button', label);
-      b.onclick = () => send(r, f);
-      row.append(b);
-    }
-    const del = el('button', 'Delete');
+  const recs = (await tx('readonly', s => s.getAll())).filter(r => r.text);
+  const el = (tag, text, cls) => Object.assign(document.createElement(tag), { textContent: text, className: cls || '' });
+  $('list').replaceChildren(...recs.reverse().map(r => {
+    const card = el('div', '', 'card'), row = el('div', '', 'row');
+    const words = r.text.split(/\s+/).filter(Boolean).length;
+    const sendButton = el('button', 'Send transcript'), del = el('button', 'Delete');
+    sendButton.onclick = () => send(r);
     del.onclick = async () => {
       if (!confirm('Delete "' + r.name + '" for good?')) return;
-      const keys = await tx('chunks', 'readonly', s => s.index('rec').getAllKeys(r.id));
-      await tx('chunks', 'readwrite', s => keys.forEach(k => s.delete(k)));
-      await tx('recs', 'readwrite', s => s.delete(r.id));
+      await tx('readwrite', s => s.delete(r.id));
       render();
     };
-    row.append(del);
-    card.append(row);
-    cards.push(card);
-  }
-  $('list').replaceChildren(...cards);
-  if (!cards.length) $('list').textContent = 'No recordings yet.';
+    row.append(sendButton, del);
+    card.append(el('div', r.name), el('div', words + ' words · ' + (r.sent ? 'Sent' : 'Not sent'), 'muted'), row);
+    return card;
+  }));
+  if (!recs.length) $('list').textContent = 'No transcripts yet.';
 }
 
-(async () => {
-  try {
-    const unfinished = (await tx('recs', 'readonly', s => s.getAll())).filter(r => !r.done);
-    for (const r of unfinished) { r.done = true; await putRec(r); }
-    if (unfinished.length) note('A recording was cut off. What was saved is in the list below.');
-    navigator.storage && navigator.storage.persist && navigator.storage.persist();
-    await render();
-  } catch (e) {
-    note('This browser cannot save recordings. Do not record here.');
-    $('start').disabled = true;
-  }
-})();
+render().then(() => navigator.storage && navigator.storage.persist && navigator.storage.persist())
+  .catch(() => { note('This browser cannot save transcripts. Do not use it here.'); $('start').disabled = true; });
 </script>
 </body>
 </html>
