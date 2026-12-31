@@ -35,11 +35,12 @@ input{width:100%}
   <div id="time">0:00</div>
   <div class="muted">Recording. Keep this screen open.</div>
   <div id="warn" role="alert"></div>
+  <div id="live" class="muted">Waiting for speech…</div>
   <button id="stop" class="main">Stop</button>
 </div>
 
 <div id="ask" class="overlay" hidden>
-  <div>Send to computer now?</div>
+  <div id="question"></div>
   <button id="send" class="main">Send</button>
   <button id="later">Later</button>
 </div>
@@ -102,6 +103,52 @@ async function send(r, file) {
 
 let recorder, stream, lock, timer, current, writes;
 
+const toText = r => r.text ? new File([r.text], r.name + '.txt', { type: 'text/plain' }) : null;
+
+// Live transcript. The audio recording carries on even if this fails.
+let speech, listening = false, interim = '', speechEnded;
+
+function transcribe(r) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const fail = () => { listening = false; $('live').textContent = 'No live transcript on this phone. Audio is still recording.'; };
+  speechEnded = Promise.resolve();
+  interim = '';
+  $('live').textContent = 'Waiting for speech…';
+  if (!SR) return fail();
+  listening = true;
+  const listen = () => {
+    let ended;
+    speechEnded = new Promise(ok => ended = ok);
+    speech = new SR();
+    speech.lang = 'en-US';
+    speech.continuous = true;
+    speech.interimResults = true;
+    speech.onresult = e => {
+      interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const said = e.results[i][0].transcript;
+        if (e.results[i].isFinal) { r.text += said.trim() + '\n'; putRec(r); }
+        else interim += said;
+      }
+      $('live').textContent = (r.text + interim).slice(-160);
+    };
+    speech.onerror = e => { if (['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'].includes(e.error)) fail(); };
+    speech.onend = () => {
+      if (interim.trim()) { r.text += interim.trim() + '\n'; interim = ''; putRec(r); }
+      ended();
+      if (listening) setTimeout(() => listening && listen(), 300);
+    };
+    try { speech.start(); } catch (e) { fail(); ended(); }
+  };
+  listen();
+}
+
+async function stopTranscribing() {
+  listening = false;
+  try { speech && speech.stop(); } catch (e) {}
+  await Promise.race([speechEnded, new Promise(ok => setTimeout(ok, 3000))]);
+}
+
 async function keepAwake() {
   try { lock = await navigator.wakeLock.request('screen'); }
   catch (e) { $('warn').textContent = 'Could not keep the screen awake. Set Auto-Lock to Never.'; }
@@ -127,7 +174,7 @@ $('start').onclick = async () => {
       id: String(d.getTime()),
       name: `${cls}_${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`,
       type: recorder.mimeType || type || 'audio/mp4',
-      done: false, sent: false
+      done: false, sent: false, text: ''
     };
     await putRec(current);
     writes = Promise.resolve();
@@ -144,6 +191,7 @@ $('start').onclick = async () => {
     track.onmute = () => { $('warn').textContent = 'Microphone was interrupted. Part of the lecture may be missing.'; };
     track.onended = () => { note('The recording was interrupted. What was captured is saved.'); stop(); };
     recorder.start(5000);
+    transcribe(current);
     const t0 = Date.now();
     timer = setInterval(() => {
       const s = Math.floor((Date.now() - t0) / 1000);
@@ -166,6 +214,7 @@ $('stop').onclick = stop;
 
 async function finish() {
   clearInterval(timer);
+  await stopTranscribing();
   stream.getTracks().forEach(t => t.stop());
   lock && lock.release().catch(() => {});
   await writes;
@@ -175,8 +224,10 @@ async function finish() {
   $('rec').hidden = true;
   $('start').disabled = false;
   await render();
-  const file = await toFile(r);
+  const text = toText(r);
+  const file = text || await toFile(r);
   if (!file) return note('No audio was captured.');
+  $('question').textContent = text ? 'Send transcript to computer now?' : 'No transcript was made. Send the audio instead?';
   $('send').onclick = () => { $('ask').hidden = true; send(r, file); };
   $('ask').hidden = false;
 }
@@ -192,9 +243,10 @@ async function render() {
     const size = file ? (file.size / 1048576).toFixed(1) + ' MB' : 'no audio';
     card.append(el('div', r.name), el('div', size + ' · ' + (r.sent ? 'Sent' : 'Not sent'), 'muted'));
     const row = el('div', '', 'row');
-    if (file) {
-      const b = el('button', 'Send');
-      b.onclick = () => send(r, file);
+    for (const [label, f] of [['Send transcript', toText(r)], ['Send audio', file]]) {
+      if (!f) continue;
+      const b = el('button', label);
+      b.onclick = () => send(r, f);
       row.append(b);
     }
     const del = el('button', 'Delete');
